@@ -25,6 +25,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Send Healthchecks.io Start Ping
+        run: |
+          curl -fsS -m 10 --retry 3 "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}/start" || true
+
       - name: Run Arbox Scheduler Agent
         env:
           ARBOX_BOX_ID: ${{ secrets.ARBOX_BOX_ID }}
@@ -39,6 +43,16 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           python fetch_schedule.py
+
+      - name: Send Healthchecks.io Success Ping
+        if: success()
+        run: |
+          curl -fsS -m 10 --retry 3 --data-raw "Workflow completed successfully" "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}" || true
+
+      - name: Send Healthchecks.io Failure Ping
+        if: failure()
+        run: |
+          curl -fsS -m 10 --retry 3 --data-raw "Workflow run failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}/fail" || true
 
       - name: Send Run Failure Alert via ntfy
         if: failure()
