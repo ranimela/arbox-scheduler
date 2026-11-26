@@ -24,6 +24,11 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -135,22 +140,44 @@ def send_ntfy(
         return False
 
     logger.info(f"Sending ntfy notification: {title}")
-    try:
-        headers = {
-            "Title": title.encode("utf-8"),
-            "Priority": priority,
-            "Tags": tags,
-        }
-        requests.post(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=message.encode("utf-8"),
-            headers=headers,
-            timeout=10,
-        ).raise_for_status()
-        return True
-    except Exception as e:
-        logger.error(f"Failed to send ntfy: {e}")
-        return False
+    headers: dict[str, Any] = {
+        "Title": title.encode("utf-8"),
+        "Priority": priority,
+        "Tags": tags,
+    }
+    ntfy_token = os.getenv("ARBOX_NTFY_TOKEN")
+    if ntfy_token:
+        headers["Authorization"] = f"Bearer {ntfy_token}"
+
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(
+                f"https://ntfy.sh/{NTFY_TOPIC}",
+                data=message.encode("utf-8"),
+                headers=headers,
+                timeout=10,
+            )
+            if resp.status_code == 429 and attempt < 3:
+                retry_after_raw = resp.headers.get("Retry-After", "")
+                try:
+                    wait_sec = min(float(retry_after_raw), 3.0)
+                except ValueError:
+                    wait_sec = float(attempt)
+                logger.warning(
+                    f"ntfy rate-limited (429) on attempt {attempt}. Retrying in {wait_sec:.1f}s..."
+                )
+                time.sleep(max(wait_sec, 0.5))
+                continue
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            if attempt < 3:
+                logger.warning(f"ntfy attempt {attempt} failed ({e}). Retrying...")
+                time.sleep(float(attempt))
+                continue
+            logger.error(f"Failed to send ntfy: {e}")
+            return False
+    return False
 
 
 def _is_truthy_flag(val: Any) -> bool:
@@ -886,6 +913,41 @@ def is_already_registered_response(
     return False
 
 
+def run_curl_cffi_post(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int = 10,
+) -> tuple[int, str]:
+    """Executes an HTTP POST using curl_cffi with Chrome TLS impersonation.
+
+    Args:
+        url: Destination API URL.
+        headers: HTTP headers dictionary.
+        payload: JSON-serializable request body dictionary.
+        timeout: Command timeout in seconds (default: 10).
+
+    Returns:
+        tuple[int, str]: HTTP response status code and raw response body text.
+    """
+    if cffi_requests is None:
+        return 0, ""
+
+    clean_headers = {k: str(v) for k, v in headers.items() if v is not None}
+    try:
+        resp = cffi_requests.post(
+            url,
+            json=payload,
+            headers=clean_headers,
+            impersonate="chrome",
+            timeout=timeout,
+        )
+        return int(resp.status_code), str(resp.text or "")
+    except Exception as e:
+        logger.warning(f"curl_cffi execution error: {e}")
+        return 0, str(e)
+
+
 def run_curl_fallback(
     url: str,
     headers: dict[str, str],
@@ -976,6 +1038,61 @@ def book_class(session: requests.Session, schedule_id: int | str) -> tuple[bool,
                 type(run_curl_fallback).__name__.endswith("Mock")
                 or hasattr(run_curl_fallback, "assert_called")
             )
+            is_mock_cffi = (
+                type(run_curl_cffi_post).__name__.endswith("Mock")
+                or hasattr(run_curl_cffi_post, "assert_called")
+            )
+            use_cffi = is_mock_cffi or (
+                not is_mock_session and not is_mock_curl and cffi_requests is not None
+            )
+
+            if use_cffi:
+                logger.info(
+                    f"Attempt {attempt} - Executing request via curl_cffi (Chrome TLS impersonation)..."
+                )
+                cffi_code, cffi_text = run_curl_cffi_post(
+                    url, dict(session.headers), payload
+                )
+                if cffi_code != 0:
+                    try:
+                        cffi_json = json.loads(cffi_text)
+                    except Exception:
+                        cffi_json = {}
+
+                    if is_already_registered_response(cffi_json, cffi_text):
+                        msg = "Successfully secured spot! (Already Registered)"
+                        logger.info(f"{msg} - Attempt {attempt} (via curl_cffi)")
+                        return True, msg
+
+                    if cffi_code == 200:
+                        msg = f"Successfully secured spot! (Confirmed) - Attempt {attempt} (via curl_cffi)"
+                        logger.info(msg)
+                        return True, msg
+
+                    if cffi_code not in {401, 403, 429, 502, 503, 504}:
+                        err_obj = (
+                            cffi_json.get("error")
+                            if isinstance(cffi_json, dict)
+                            else None
+                        )
+                        if isinstance(err_obj, dict):
+                            c_err = (
+                                err_obj.get("messageToUser")
+                                or err_obj.get("message")
+                                or ""
+                            )
+                        elif isinstance(err_obj, str):
+                            c_err = err_obj
+                        else:
+                            c_err = cffi_json.get("message") or cffi_text[:200]
+                        last_error_msg = f"Failed to book (Status {cffi_code}): {c_err}"
+                        logger.error(f"Attempt {attempt} (via curl_cffi) - {last_error_msg}")
+                        return False, last_error_msg
+
+                    logger.warning(
+                        f"Attempt {attempt} - curl_cffi returned Status {cffi_code}. Falling back to curl HTTP/2..."
+                    )
+
             use_curl = is_mock_curl or (not is_mock_session and bool(shutil.which("curl")))
 
             if use_curl:

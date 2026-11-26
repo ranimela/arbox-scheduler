@@ -1760,3 +1760,44 @@ def test_main_booking_failure_exits_nonzero_on_workflow_dispatch(
     assert exc_info.value.code == 1
     mock_send_ntfy.assert_called_once()
     assert "Booking Failed" in mock_send_ntfy.call_args.args[0]
+
+
+def test_send_ntfy_retries_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies that send_ntfy retries on HTTP 429 Too Many Requests and succeeds."""
+    from fetch_schedule import send_ntfy
+
+    fixed_now = datetime(2026, 9, 12, 21, 0, tzinfo=ZoneInfo("Asia/Jerusalem"))
+    monkeypatch.setattr("fetch_schedule.get_israel_time", lambda: fixed_now)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    resp_429 = MagicMock()
+    resp_429.status_code = 429
+    resp_429.headers = {"Retry-After": "1"}
+
+    resp_200 = MagicMock()
+    resp_200.status_code = 200
+    resp_200.raise_for_status.return_value = None
+
+    mock_post = MagicMock(side_effect=[resp_429, resp_200])
+    monkeypatch.setattr("requests.post", mock_post)
+
+    assert send_ntfy("Test Title", "Test Body") is True
+    assert mock_post.call_count == 2
+
+
+def test_book_class_uses_curl_cffi_primary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies that book_class uses run_curl_cffi_post when available and returns success."""
+    from fetch_schedule import book_class
+
+    session = MagicMock()
+    session.headers = {"accesstoken": "tok"}
+
+    monkeypatch.setattr(
+        "fetch_schedule.run_curl_cffi_post",
+        MagicMock(return_value=(200, '{"status": "ok"}')),
+    )
+
+    ok, msg = book_class(session, 12345)
+    assert ok is True
+    assert "curl_cffi" in msg
+    session.post.assert_not_called()
