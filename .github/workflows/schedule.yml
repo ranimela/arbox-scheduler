@@ -5,6 +5,10 @@ concurrency:
   cancel-in-progress: true
 
 on:
+  schedule:
+    # Backup crons in case the external webhook misses a day
+    - cron: '47 17 * * *' # 19:47 Israel Winter (UTC+2) / 20:47 Israel Summer (UTC+3)
+    - cron: '17 18 * * *' # 20:17 Israel Winter (UTC+2) / 21:17 Israel Summer (UTC+3)
   workflow_dispatch:
 
 jobs:

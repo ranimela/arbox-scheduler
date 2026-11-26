@@ -1632,6 +1632,7 @@ def main() -> None:
             # or was explicitly manually triggered. Late runners must never send failure alerts.
             if waited_for_window or github_event == "workflow_dispatch":
                 send_ntfy(ntfy_title, ntfy_msg, priority="high")
+                sys.exit(1)
             else:
                 logger.warning(
                     "Skipping 'Booking Failed' notification: runner started late and did not participate in the 21:00:00 countdown."
