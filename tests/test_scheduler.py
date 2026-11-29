@@ -1801,3 +1801,60 @@ def test_book_class_uses_curl_cffi_primary(monkeypatch: pytest.MonkeyPatch) -> N
     assert ok is True
     assert "curl_cffi" in msg
     session.post.assert_not_called()
+
+
+def test_secondary_runner_suppresses_failure_ntfy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verifies that secondary matrix runners (ARBOX_RUNNER_ID=2) suppress failure ntfy but still exit 1."""
+    from fetch_schedule import main
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("ARBOX_RUNNER_ID", "2")
+    monkeypatch.setattr("fetch_schedule.EMAIL", "test@example.com")
+    monkeypatch.setattr("fetch_schedule.PASSWORD", "secret")
+    monkeypatch.setattr("fetch_schedule.PROJECT_DIR", tmp_path)
+
+    fixed_now = datetime(2026, 9, 12, 20, 50, tzinfo=ZoneInfo("Asia/Jerusalem"))
+    monkeypatch.setattr("fetch_schedule.get_israel_time", lambda: fixed_now)
+
+    mock_session = MagicMock()
+    mock_token_resp = MagicMock()
+    mock_token_resp.status_code = 200
+    mock_token_resp.json.return_value = {"data": {"token": "fake_token"}}
+
+    mock_sched_resp = MagicMock()
+    mock_sched_resp.status_code = 200
+    mock_sched_resp.json.return_value = {
+        "data": [
+            {
+                "id": 99999,
+                "time": "08:30",
+                "is_user_signed_to_schedule": None,
+                "booking_option": "insertScheduleUser",
+                "series": {"id": 187541, "series_name": "WOD"},
+            }
+        ]
+    }
+    mock_session.post.side_effect = [
+        mock_token_resp,
+        mock_sched_resp,
+        mock_token_resp,
+        mock_sched_resp,
+    ]
+    monkeypatch.setattr("requests.Session", lambda: mock_session)
+    monkeypatch.setattr("fetch_schedule.wait_for_precision_window", lambda **kw: True)
+
+    mock_send_ntfy = MagicMock()
+    monkeypatch.setattr("fetch_schedule.send_ntfy", mock_send_ntfy)
+
+    monkeypatch.setattr(
+        "fetch_schedule.book_class",
+        lambda session, cid: (False, "Failed to book (Status 403): Cloudflare"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 1
+    mock_send_ntfy.assert_not_called()

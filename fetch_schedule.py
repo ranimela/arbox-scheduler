@@ -523,11 +523,12 @@ def wait_for_precision_window(
         f"Target Time: {target_time_isr.strftime('%H:%M:%S')} Israel Time ({target_time_utc.strftime('%H:%M:%S')} UTC)"
     )
 
-    # Initial "I am here" notification
-    send_ntfy(
-        title="Arbox Agent Active",
-        message=f"Standing by for 21:00:00 registration.\nExpected wake-up: {expected_wake.strftime('%H:%M')} UTC\nGitHub Delay: {delay_mins}m",
-    )
+    # Initial "I am here" notification (only from primary runner to avoid ntfy 429s)
+    if os.getenv("ARBOX_RUNNER_ID", "1") == "1":
+        send_ntfy(
+            title="Arbox Agent Active",
+            message=f"Standing by for 21:00:00 registration.\nExpected wake-up: {expected_wake.strftime('%H:%M')} UTC\nGitHub Delay: {delay_mins}m",
+        )
 
     has_sent_pre_notification = False
     has_refreshed_token = False
@@ -536,14 +537,15 @@ def wait_for_precision_window(
         now = get_israel_time()
         remaining = (target_time_isr - now).total_seconds()
 
-        # 20:59 Notification (60 seconds before target)
+        # 20:59 Notification (60 seconds before target, primary runner only)
         if 59 <= remaining <= 61 and not has_sent_pre_notification:
             logger.info("[20:59] Sending T-minus 1 minute status update...")
-            send_ntfy(
-                title="T-minus 1 Minute",
-                message=f"Targeting: {pre_notify_msg or 'No specific target found.'}",
-                priority="high",
-            )
+            if os.getenv("ARBOX_RUNNER_ID", "1") == "1":
+                send_ntfy(
+                    title="T-minus 1 Minute",
+                    message=f"Targeting: {pre_notify_msg or 'No specific target found.'}",
+                    priority="high",
+                )
             has_sent_pre_notification = True
 
         # T-minus 30 seconds token refresh (20:59:30)
@@ -1777,7 +1779,8 @@ def main() -> None:
             # Only send failure notification if this runner actually counted down to 21:00:00
             # or was explicitly manually triggered. Late runners must never send failure alerts.
             if waited_for_window or github_event == "workflow_dispatch":
-                send_ntfy(ntfy_title, ntfy_msg, priority="high")
+                if os.getenv("ARBOX_RUNNER_ID", "1") == "1":
+                    send_ntfy(ntfy_title, ntfy_msg, priority="high")
                 sys.exit(1)
             else:
                 logger.warning(

@@ -14,6 +14,10 @@ on:
 jobs:
   run-arbox-agent:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner_id: [1, 2, 3]
 
     steps:
       - name: Checkout the repository
@@ -30,6 +34,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Send Healthchecks.io Start Ping
+        if: matrix.runner_id == 1
         run: |
           curl -fsS -m 10 --retry 3 "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}/start" || true
 
@@ -42,27 +47,39 @@ jobs:
           ARBOX_USER_ID: ${{ secrets.ARBOX_USER_ID }}
           ARBOX_MEMBERSHIP_USER_ID: ${{ secrets.ARBOX_MEMBERSHIP_USER_ID }}
           ARBOX_NTFY_TOPIC: ${{ secrets.ARBOX_NTFY_TOPIC }}
+          ARBOX_PROXY: ${{ secrets.ARBOX_PROXY }}
+          ARBOX_RUNNER_ID: ${{ matrix.runner_id }}
           TARGET_DAYS: ${{ vars.TARGET_DAYS }}
           TARGET_HOUR: ${{ vars.TARGET_HOUR }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           python fetch_schedule.py
 
-      - name: Send Healthchecks.io Success Ping
-        if: success()
+  finalize:
+    needs: run-arbox-agent
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate Matrix Results and Notify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HC_URL: ${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}
+          NTFY_TOPIC: ${{ secrets.ARBOX_NTFY_TOPIC || 'arbox-scheduler-ranimela' }}
         run: |
-          curl -fsS -m 10 --retry 3 --data-raw "Workflow completed successfully" "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}" || true
+          any_success=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
+            | python3 -c "import sys, json; jobs = json.load(sys.stdin).get('jobs', []); print('true' if any(j.get('name','').startswith('run-arbox-agent') and j.get('conclusion') == 'success' for j in jobs) else 'false')")
 
-      - name: Send Healthchecks.io Failure Ping
-        if: failure()
-        run: |
-          curl -fsS -m 10 --retry 3 --data-raw "Workflow run failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}/fail" || true
-
-      - name: Send Run Failure Alert via ntfy
-        if: failure()
-        run: |
-          curl -H "Title: ❌ Arbox Workflow Failed" \
-               -H "Priority: high" \
-               -H "Tags: warning,github" \
-               -d "The Arbox Scheduler workflow run has failed. Check run logs for details: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-               https://ntfy.sh/${{ secrets.ARBOX_NTFY_TOPIC || 'arbox-scheduler-ranimela' }}
+          if [ "$any_success" = "true" ]; then
+            echo "At least one runner succeeded."
+            curl -fsS -m 10 --retry 3 --data-raw "Workflow completed successfully" "$HC_URL" || true
+          else
+            echo "All runners failed."
+            curl -fsS -m 10 --retry 3 --data-raw "Workflow run failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" "$HC_URL/fail" || true
+            curl -H "Title: ❌ Arbox Workflow Failed" \
+                 -H "Priority: high" \
+                 -H "Tags: warning,github" \
+                 -d "All Arbox Scheduler runners failed. Check run logs: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+                 "https://ntfy.sh/$NTFY_TOPIC" || true
+            exit 1
+          fi
