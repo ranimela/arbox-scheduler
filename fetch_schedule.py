@@ -546,9 +546,9 @@ def wait_for_precision_window(
             )
             has_sent_pre_notification = True
 
-        # T-minus 15 seconds token refresh (20:59:45)
+        # T-minus 30 seconds token refresh (20:59:30)
         # Pre-authenticates ahead of the top-of-hour rush to guarantee zero latency at 21:00:00.000
-        if remaining <= 16 and not has_refreshed_token and token_refresh_callback:
+        if remaining <= 31 and not has_refreshed_token and token_refresh_callback:
             if remaining > 2:
                 logger.info(
                     "[20:59:45] Refreshing authentication token ahead of 21:00:00 launch..."
@@ -913,13 +913,28 @@ def is_already_registered_response(
     return False
 
 
+_CFFI_SESSION: Any = None
+
+
+def get_cffi_session() -> Any:
+    """Returns a persistent curl_cffi Session with Chrome TLS impersonation and optional proxy."""
+    global _CFFI_SESSION
+    if cffi_requests is None:
+        return None
+    if _CFFI_SESSION is None:
+        proxy_url = os.getenv("ARBOX_PROXY") or os.getenv("HTTPS_PROXY")
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        _CFFI_SESSION = cffi_requests.Session(impersonate="chrome", proxies=proxies)
+    return _CFFI_SESSION
+
+
 def run_curl_cffi_post(
     url: str,
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout: int = 10,
 ) -> tuple[int, str]:
-    """Executes an HTTP POST using curl_cffi with Chrome TLS impersonation.
+    """Executes an HTTP POST using a persistent curl_cffi Session with Chrome TLS impersonation.
 
     Args:
         url: Destination API URL.
@@ -930,16 +945,23 @@ def run_curl_cffi_post(
     Returns:
         tuple[int, str]: HTTP response status code and raw response body text.
     """
-    if cffi_requests is None:
+    cffi_sess = get_cffi_session()
+    if cffi_sess is None:
         return 0, ""
 
-    clean_headers = {k: str(v) for k, v in headers.items() if v is not None}
+    # Preserve Chrome impersonation's native User-Agent and ensure Origin/Referer are intact
+    clean_headers = {
+        k: str(v)
+        for k, v in headers.items()
+        if v is not None and k.lower() != "user-agent"
+    }
+    clean_headers.setdefault("Origin", "https://site.arboxapp.com")
+    clean_headers.setdefault("Referer", "https://site.arboxapp.com/")
     try:
-        resp = cffi_requests.post(
+        resp = cffi_sess.post(
             url,
             json=payload,
             headers=clean_headers,
-            impersonate="chrome",
             timeout=timeout,
         )
         return int(resp.status_code), str(resp.text or "")
@@ -1667,7 +1689,14 @@ def main() -> None:
                 f"Token refresh error: {e}. Proceeding with existing session."
             )
 
-    # Start Precision Timer with target info and T-minus 15s token refresh callback
+    # Start Precision Timer with target info and T-minus 30s token refresh callback
+    # Also warm up persistent curl_cffi session cookies ahead of 21:00:00 if available
+    if not is_already_booked and target_class_id and cffi_requests is not None:
+        try:
+            run_curl_cffi_post(schedule_url, dict(session.headers), payload, timeout=5)
+        except Exception as e:
+            logger.debug(f"curl_cffi cookie warmup skipped: {e}")
+
     waited_for_window = wait_for_precision_window(
         pre_notify_msg=target_summary_with_spots,
         token_refresh_callback=refresh_token if (not is_already_booked and target_class_id) else None,
