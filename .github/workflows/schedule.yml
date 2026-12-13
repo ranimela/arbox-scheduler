@@ -39,6 +39,7 @@ jobs:
           curl -fsS -m 10 --retry 3 "${{ secrets.HEALTHCHECKS_URL || 'https://hc-ping.com/2a9fc91c-50e1-458f-b047-1dd1ab5af691' }}/start" || true
 
       - name: Run Arbox Scheduler Agent
+        id: agent
         env:
           ARBOX_BOX_ID: ${{ secrets.ARBOX_BOX_ID }}
           ARBOX_LOCATION_ID: ${{ secrets.ARBOX_LOCATION_ID }}
@@ -53,7 +54,15 @@ jobs:
           TARGET_HOUR: ${{ vars.TARGET_HOUR }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          python fetch_schedule.py
+          if python fetch_schedule.py; then
+            echo "booked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "booked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mark Booking Succeeded
+        if: steps.agent.outputs.booked == 'true'
+        run: echo "Runner ${{ matrix.runner_id }} succeeded."
 
   finalize:
     needs: run-arbox-agent
@@ -68,7 +77,7 @@ jobs:
         run: |
           any_success=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
-            | python3 -c "import sys, json; jobs = json.load(sys.stdin).get('jobs', []); print('true' if any(j.get('name','').startswith('run-arbox-agent') and j.get('conclusion') == 'success' for j in jobs) else 'false')")
+            | python3 -c "import sys, json; jobs = json.load(sys.stdin).get('jobs', []); print('true' if any(s.get('name') == 'Mark Booking Succeeded' and s.get('conclusion') == 'success' for j in jobs if j.get('name','').startswith('run-arbox-agent') for s in j.get('steps', [])) else 'false')")
 
           if [ "$any_success" = "true" ]; then
             echo "At least one runner succeeded."
